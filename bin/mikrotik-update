@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
-# mikrotik-update - Update packages and routerboard over ssh
-# Copyright (c) 2025 - Hans Strijker
+# mikrotik-update v1.1.0 - Update packages and routerboard over ssh
+# Copyright (c) 2025-2026 - Hans Strijker
 # Licensed under LGPL-3.0
 
 
@@ -12,13 +12,6 @@
 ################################################################################
 
 cl_args=( "$@" )
-
-arg_help=0
-arg_software=0
-arg_firmware=0
-arg_two_step_firmware=0
-arg_host_lookup=1
-arg_hosts=()
 
 app_name='mikrotik-update'
 app_description="${app_name} - "
@@ -71,8 +64,7 @@ OPTIONS:
   -2, --two-step-firmware  Update firmware first to locally available version,
                            before updating the software.
   -u, --update             Update both software and firmware.
-  -L, --skip-host-lookup   Do not use the 'host' command to check if a hostname
-                           or address is valid.
+  -L, --long-status        Output full version yaml.
 EOF
 )"
 
@@ -82,6 +74,13 @@ EOF
 # Command-line parsing                                                         #
 #                                                                              #
 ################################################################################
+
+arg_help=0
+arg_software=0
+arg_firmware=0
+arg_two_step_firmware=0
+arg_long_status=0
+arg_hosts=()
 
 parse_args() {
   local i a arg parse_args=1 active_arg=''
@@ -95,7 +94,7 @@ parse_args() {
         'update-firmware')   arg_firmware=1;;
         'two-step-firmware') arg_two_step_firmware=1;;
         'update')            arg_software=1; arg_firmware=1;;
-        'skip-host-lookup')  arg_host_lookup=0;;
+        'long-status')       arg_long_status=1;;
         *) echo "Command-line argument '${arg}' not recognized." >&2;
            return 1;;
       esac
@@ -108,7 +107,7 @@ parse_args() {
           'F')      arg_firmware=1;;
           '2')      arg_two_step_firmware=1;;
           'u')      arg_software=1; arg_firmware=1;;
-          'H')      arg_host_lookup=0;;
+          'L')      arg_long_status=1;;
           *) echo "Command-line argument '-${a}' not recognized." >&2;
              return 1;;
         esac
@@ -140,39 +139,16 @@ timestamp() {
   date -u +%s
 }
 
-lstrip() {
-  local s="${1}" c="${2:-[:space:]}"
-  echo -en "${s#${s%%[!${c}]*}}"
-}
-
-rstrip() {
-  local s="${1}" c="${2:-[:space:]}"
-  echo -en "${s%${s##*[!${c}]}}"
-}
-
-strip() {
-  local s="${1}" c="${2:-[:space:]}"
-  s="${s%${s##*[!${c}]}}"
-  echo -en "${s#${s%%[!${c}]*}}"
-}
-
-
 ################################################################################
 #                                                                              #
 # Connection utilities                                                         #
 #                                                                              #
 ################################################################################
 
-host_lookup() {
-  # Test if a host exists. Might cause a delay polling the DNS server(s).
-  local host="${1}"
-  host -W1 -R1 "${host}" > /dev/null 2>&1
-}
-
 host_available() {
-  # Pings host (standard ICMP ECHO_REQUEST) to see if it's there.
+  # Checks if a host is available to receive SSH connections.
   local host="${1}"
-  ping -c 1 -W 1 "${host}" > /dev/null 2>&1
+  ssh -o ConnectTimeout=1 "${host}" echo > /dev/null 2>&1
 }
 
 wait_for_host_unavailable() {
@@ -220,21 +196,8 @@ ssh_run() {
 #                                                                              #
 ################################################################################
 
-_parse_version() {
-  local line="$(grep '^\s*'"${1}"'\s*:' <<< "${2}" | tail -n 1)"
-  strip "${line#*:}"
-}
-
-_software_updatable() {
-  ! [[ "${software_latest}" == "${software_installed}" ]]
-}
-
-_firmware_updatable() {
-  ! [[ "${firmware_latest}" == "${firmware_installed}" ]]
-}
-
 retrieve_versions() {
-  local host="${1}" output='' tuptuo=''
+  local host="${1}" output=''
   printf '\e[K'"${msg_versions_start}"'\r' "${host}" >&2
   if ! output="$(ssh_run "${host}" "${ros_cmds_versions[@]}" 2>&1)"; then
     printf '\e[K'"${msg_err_no_versions}"'\r' "${host}" >&2
@@ -243,28 +206,98 @@ retrieve_versions() {
   fi
   
   printf '\e[K'"${msg_versions_parse}"'\r' "${host}" >&2
-  software_installed="$(_parse_version "installed-version" "${output}")"
-  software_latest="$(_parse_version "latest-version" "${output}")"
-  firmware_installed="$(_parse_version "current-firmware" "${output}")"
-  firmware_latest="$(_parse_version "upgrade-firmware" "${output}")"
+  local IFS key val swi=1 swa=1 fwi=1 fwa=1
+  software_installed=''
+  software_available=''
+  software_updatable=0
+  firmware_installed=''
+  firmware_available=''
+  firmware_updatable=0
+  status=''
+  while IFS= read line; do
+    key="${line%%:*}"
+    val="${line#*:}"
+    if (( swi )) && [[ "${key}" == 'installed-version' ]]; then
+      software_installed="${line#*:}"; swi=0
+    elif (( swa )) && [[ "${key}" == 'latest-version' ]]; then
+      software_available="${line#*:}"; swa=0
+    elif (( fwi )) && [[ "${key}" == 'current-firmware' ]]; then
+      firmware_installed="${line#*:}"; fwi=0
+    elif (( fwa )) && [[ "${key}" == 'upgrade-firmware' ]]; then
+      firmware_available="${line#*:}"; fwa=0
+    fi
+  done < <(tac <<< "${output}" \
+           | sed -e 's/\r//g' \
+                 -e 's/^\s*//' \
+                 -e 's/\s*$//' \
+                 -e 's/:\s*/:/')
   printf '\e[K' >&2
+  
+  if [[ -z "${software_installed}" ]]; then
+    echo "Could not retrieve the currently installed software version." >&2
+    return 1
+  elif [[ -z "${firmware_installed}" ]]; then
+    echo "Could not retrieve the currently installed firmware version." >&2
+    return 1
+  elif [[ -z "${software_available}" ]]; then
+    echo "Could not retrieve the latest available software version." >&2
+    return 1
+  elif [[ -z "${firmware_available}" ]]; then
+    echo "Could not retrieve the latest available firmware version." >&2
+    return 1
+  fi
+  
+  if [[ "${software_installed}" != "${software_available}" ]]; then
+    software_updatable=1
+  fi
+  if [[ "${firmware_installed}" != "${firmware_available}" ]]; then
+    firmware_updatable=1
+  fi
 }
 
-prettify_versions() {
-  local software_updatable firmware_updatable
-  _software_updatable && software_updatable=true || software_updatable=false
-  _firmware_updatable && firmware_updatable=true || firmware_updatable=false
-  yq '.' << EOF
-- host: "${host}"
-  software:
-    latest: "${software_latest}"
-    installed: "${software_installed}"
-    updatable: ${software_updatable}
-  firmware:
-    latest: "${firmware_latest}"
-    installed: "${firmware_installed}"
-    updatable: ${firmware_updatable}
-EOF
+yaml_status_full() {
+  local n=$'\n' status='' swu='false' fwu='false'
+  (( software_updatable )) && swu='true'
+  (( firmware_updatable )) && fwu='true'
+  
+  status+="${host}:${n}"
+  status+="  software:${n}"
+  status+="    installed: \"${software_installed}\"${n}"
+  status+="    available: \"${software_available}\"${n}"
+  status+="    updatable: ${swu}${n}"
+  status+="  firmware:${n}"
+  status+="    installed: \"${firmware_installed}\"${n}"
+  status+="    available: \"${firmware_available}\"${n}"
+  status+="    updatable: ${fwu}${n}"
+  echo -n "${status}"
+}
+
+yaml_status_brief() {
+  local n=$'\n' status=''
+  if (( software_updatable || firmware_updatable )); then
+    status+="${host}:${n}"
+    if (( software_updatable )); then
+      status+="  software:${n}"
+      status+="    installed: \"${software_installed}\"${n}"
+      status+="    available: \"${software_available}\"${n}"
+    else
+      status+="  software: \"${software_installed}\"${n}"
+    fi
+    if (( firmware_updatable )); then
+      status+="  firmware:${n}"
+      status+="    installed: \"${firmware_installed}\"${n}"
+      status+="    available: \"${firmware_available}\"${n}"
+    else
+      status+="  firmware: \"${firmware_installed}\"${n}"
+    fi
+  elif [[ "${software_installed}" != "${firmware_installed}" ]]; then
+    status+="${host}:${n}"
+    status+="  software: \"${software_installed}\"${n}"
+    status+="  firmware: \"${firmware_installed}\"${n}"
+  else
+    status+="${host}: \"${software_installed}\"${n}"
+  fi
+  echo -n "${status}"
 }
 
 update_software() {
@@ -282,7 +315,7 @@ update_software() {
     return 1
   fi
   printf '\e[K'"${msg_software_done}"'\n' \
-      "${host}" "${software_installed}" "${software_latest}" >&2
+      "${host}" "${software_installed}" "${software_available}" >&2
 }
 
 update_firmware() {
@@ -300,7 +333,7 @@ update_firmware() {
     return 1
   fi
   printf '\e[K'"${msg_firmware_done}"'\n' \
-      "${host}" "${firmware_installed}" "${firmware_latest}" >&2
+      "${host}" "${firmware_installed}" "${firmware_available}" >&2
 }
 
 
@@ -310,29 +343,33 @@ update_firmware() {
 #                                                                              #
 ################################################################################
 
+init() {
+  yq_cmd="$(type -P 'yq')" || yq_cmd="$(type -P cat)"
+}
+
 main() {
   local host='' vers=''
   for host in "${arg_hosts[@]}"; do
-    if (( arg_host_lookup )) && ! host_lookup "${host}"; then
-      echo "Could not lookup host '${host}' - skipping." >&2
-      continue
-    fi
-    retrieve_versions "${host}"
+    retrieve_versions "${host}" || continue
     
-    if (( arg_firmware && arg_two_step_firmware )) && _firmware_updatable; then
+    if (( arg_firmware && arg_two_step_firmware )) && (( firmware_updatable )); then
       update_firmware "${host}" || continue
       retrieve_versions "${host}"
     fi
-    if (( arg_software )) && _software_updatable; then
+    if (( arg_software )) && (( software_updatable )); then
       update_software "${host}" || continue
       retrieve_versions "${host}"
     fi
-    if (( arg_firmware )) && _firmware_updatable; then
+    if (( arg_firmware )) && (( firmware_updatable )); then
       update_firmware "${host}" || continue
       retrieve_versions "${host}"
     fi
-    prettify_versions
+    if (( arg_long_status )); then
+      "${yq_cmd}" < <(yaml_status_full)
+    else
+      "${yq_cmd}" < <(yaml_status_brief)
+    fi
   done
 }
 
-parse_args "${cl_args[@]}" && main
+parse_args "${cl_args[@]}" && init && main
