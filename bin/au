@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+
+(( $(id -u) )) && echo "This script requires elevation." >&2 && exit 255
+args=( "$@" )
+
+parse_args() {
+  arg_help=0
+  arg_list=1
+  arg_update=1
+  arg_upgrade=0
+  arg_full_upgrade=0
+  arg_yes=0
+  arg_purge=0
+  arg_autoremove=0
+  arg_clean=0
+  
+  local i a arg parse=1 active=''
+  for arg in "${args[@]}"; do
+    ((   parse )) && [[ "${arg}" == '--' ]] && parse=0 && continue
+    (( ! parse )) && [[ "${arg}" == '++' ]] && parse=1 && continue
+    if (( parse )) && [[ "${arg:0:2}" == '--' ]]; then
+      case "${arg:2}" in
+        'help')         arg_help=1;;
+        'no-list')      arg_list=0;;
+        'no-update')    arg_update=0;;
+        'upgrade')      arg_upgrade=1;;
+        'full-upgrade') arg_full_upgrade=1;;
+        'yes')          arg_yes=1;;
+        'purge')        arg_purge=1;;
+        'autoremove')   arg_autoremove=1;;
+        'clean')        arg_clean=1;;
+        *) echo "Argument '${arg}' not supported." >&2;
+           return 255;;
+      esac
+    elif (( parse )) && [[ "${arg:0:1}" == '-' ]]; then
+      for (( i=1; i<${#arg}; i++ )); do
+        case "${arg:i:1}" in
+          'h'|'?') arg_help=1;;
+          'L')     arg_list=0;;
+          'U')     arg_update=0;;
+          *) echo "Argument '-${arg:i:1}' not supported." >&2;
+             return 255;;
+        esac
+      done
+    else
+      # This program has no parameters with values.
+      echo "Orphaned argument '${arg}' encountered." >&2
+      return 255
+    fi
+  done
+  if (( arg_help )); then
+    cat << EOF >&2
+au - Apt update, list, and upgrade, in 1 go.
+USAGE:
+  au [OPTIONS]
+
+OPTIONS:
+  -h, --help           Show this help message.
+  -L, --no-list        Do not show updatable packages.
+  -U, --no-update      Do not update the apt cache.
+      --upgrade        Perform an upgrade.
+      --full-upgrade   Perform a full upgrade.
+      --yes            Answer 'yes' to most things.
+      --autoremove     Autoremove lingering applications.
+      --purge          Purge resources - combined with --autoremove.
+      --clean          Clean the apt cache.
+EOF
+    exit 0
+  fi
+}
+
+main() {
+  local query cont cmd=()
+  (( arg_clean ))  && apt-get clean
+  (( arg_update )) && apt-get update
+  (( arg_list ))   && apt list --upgradable
+  if ! (( arg_full_upgrade + arg_upgrade )); then
+    query=$'Do you want to perform an upgrade? [\e[4;3mno\e[0m/yes/full] '
+    read -p "${query}" cont
+    if [[ "${cont,,}" =~ ^y(es)?$ ]]; then
+      arg_upgrade=1
+    elif [[ "${cont,,}" =~ ^f(ull)?$ ]]; then
+      arg_full_upgrade=1
+    else
+      echo "Ack - not performing an upgrade." >&2
+    fi
+  fi
+  
+  if (( arg_full_upgrade )); then
+    cmd=( apt-get dist-upgrade )
+  elif (( arg_upgrade )); then
+    cmd=( apt-get upgrade )
+  fi
+  
+  (( ${#cmd[@]} )) && (( arg_yes )) && cmd+=( '--yes' )
+  (( ${#cmd[@]} )) && "${cmd[@]}"
+  
+  if (( arg_autoremove )); then
+    cmd=( apt-get )
+    (( arg_yes ))   && cmd+=( '--yes' )
+    (( arg_purge )) && cmd+=( '--purge' )
+    "${cmd[@]}" autoremove
+  fi
+}
+
+parse_args && main
